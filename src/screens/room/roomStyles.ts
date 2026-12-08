@@ -374,6 +374,31 @@ export const styles = StyleSheet.create({
   liveResolveBtnGhost: { paddingHorizontal: 26, paddingVertical: 10, borderRadius: 22, borderWidth: 1 },
   liveResolveBtnGhostText: { color: 'rgba(255,255,255,0.9)', fontSize: 14, fontWeight: '800' },
   roomModalShade: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' },
+  /**
+   * 小房间入房问题弹窗（加密频道，用户 2026-12-08）：遮罩居中 + 卡片。
+   * 与 roomModalShade（贴底面板）区分开 —— 这里是「填一个答案」的对话框，居中更直观。
+   */
+  roomAccessShade: {
+    flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+  },
+  roomAccessCard: {
+    width: 340, maxWidth: '90%', borderRadius: 18, borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 18, paddingTop: 16, paddingBottom: 14, gap: 10,
+  },
+  roomAccessHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  roomAccessTitle: { fontSize: 14, fontWeight: '700', flexShrink: 1 },
+  /** 问题文案可能较长（偶像写的题目）：限高可滚，避免把按钮挤出屏幕 */
+  roomAccessQuestionWrap: { maxHeight: 150 },
+  roomAccessQuestion: { fontSize: 13, lineHeight: 19 },
+  roomAccessInput: {
+    height: 42, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12, fontSize: 13,
+  },
+  roomAccessError: { fontSize: 11 },
+  roomAccessActions: { flexDirection: 'row', gap: 10, justifyContent: 'flex-end' },
+  roomAccessBtn: { minWidth: 84, paddingHorizontal: 18, paddingVertical: 9, borderRadius: 999, alignItems: 'center' },
+  roomAccessBtnText: { fontSize: 12, fontWeight: '700' },
   /** 横屏：底板横排、面板贴右（与弹幕列表 / 弹幕设置同一套抽屉） */
   roomModalShadeLandscape: { flexDirection: 'row', justifyContent: 'flex-end' },
   /** 横屏：房间菜单列表收窄 + 允许收缩（同上） */

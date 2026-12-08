@@ -243,12 +243,18 @@ async function fetchJsonStrict<T>(url: string): Promise<T> {
   return res as T;
 }
 
-function xhrPost(url: string, data: any, headers: Record<string, string>): Promise<any> {
+function xhrPost(
+  url: string,
+  data: any,
+  headers: Record<string, string>,
+  options: { exactBigInts?: boolean } = {},
+): Promise<any> {
   return requestJson(url, {
     method: 'POST',
     body: data,
     headers,
     timeout: 15000,
+    exactBigInts: !!options.exactBigInts,
   });
 }
 

@@ -409,12 +409,12 @@ async function createSignedHeaders(token?: string, modern = false, patch: Header
   };
 }
 
-async function rawPost(url: string, data: any, options: { token?: string; modern?: boolean; headers?: HeadersMap; signed?: boolean } = {}) {
+async function rawPost(url: string, data: any, options: { token?: string; modern?: boolean; headers?: HeadersMap; signed?: boolean; exactBigInts?: boolean } = {}) {
   const token = options.token ?? tokenFromStore();
   const headers = options.signed === false
     ? { ...createHeaders(token, null, !!options.modern, await ensureDeviceId()), ...(options.headers || {}) }
     : await createSignedHeaders(token, !!options.modern, options.headers || {});
-  return xhrPost(url, data, headers);
+  return xhrPost(url, data, headers, { exactBigInts: options.exactBigInts });
 }
 
 function parsePocketJson(text: string): any {
@@ -431,13 +431,14 @@ async function signedHeaders(token?: string, modern = false, patch: HeadersMap =
   return createSignedHeaders(token ?? tokenFromStore(), modern, patch);
 }
 
-async function pocketPost(url: string, data: any, options: { tokenRequired?: boolean; modern?: boolean; headers?: HeadersMap; fallback?: string; signed?: boolean } = {}) {
+async function pocketPost(url: string, data: any, options: { tokenRequired?: boolean; modern?: boolean; headers?: HeadersMap; fallback?: string; signed?: boolean; exactBigInts?: boolean } = {}) {
   const token = options.tokenRequired === false ? tokenFromStore() : requireToken();
   const res = await rawPost(url, data, {
     token,
     modern: options.modern,
     headers: options.headers,
     signed: options.signed !== false,
+    exactBigInts: options.exactBigInts,
   });
   return assertPocketOk(res, options.fallback);
 }
@@ -971,6 +972,40 @@ export const pocketApi = {
   },
 
   async getRoomInfo(channelId: string) {    return pocketPost(`${BASE}/im/api/v1/im/team/room/info`, { channelId: String(channelId) }, { tokenRequired: false, fallback: '获取房间信息失败' });
+  },
+
+  /**
+   * 小房间（加密频道）**入房条件**核对 —— 对齐桌面端 `fetchRoomReadingAccess`。
+   *
+   * 为什么单独一个方法（用户 2026-12-08「小房间都显示关闭了」）：
+   *   · 2001（需要回答入房问题）/2002（条件未满足）都是**有意义的业务状态**，
+   *     不能像 `getRoomInfo` 那样被 `assertPocketOk` 抛成异常，否则拿不到 question/tip；
+   *   · `questionId` 是长整数，必须用 exactBigInts 解析（普通 JSON.parse 会丢精度，
+   *     答案提交时对不上题）。
+   *
+   * 返回原始响应体，交给 `utils/roomAccessRules.parseRoomAccess` 判定。
+   */
+  async getRoomAccessRaw(channelId: string | number) {
+    const cid = String(channelId || '');
+    if (!cid) throw new Error('missing channelId');
+    return rawPost(`${BASE}/im/api/v1/im/team/room/info`, { channelId: cid }, {
+      headers: createCheckinHeaders(),
+      exactBigInts: true,
+    });
+  },
+
+  /**
+   * 提交小房间「入房问题」的答案。
+   * 通过后服务端会记住该账号的访问权限，之后直接读消息即可（无需再来这一步）。
+   * 不抛错：失败文案（答案不对/超时）由页面展示。
+   */
+  async verifyRoomAnswer(questionId: string | number, answer: string) {
+    const qid = String(questionId ?? '').trim();
+    const text = String(answer ?? '').trim();
+    if (!qid || !text) throw new Error('missing questionId or answer');
+    return rawPost(`${BASE}/im/api/v1/team/channel/question/answer/verify`, { questionId: qid, answer: text }, {
+      headers: createCheckinHeaders(),
+    });
   },
 
   /**

@@ -103,6 +103,8 @@ import {
 } from '../utils/roomUnreadRules';
 // 「{days} 天内偶像无消息」判定（用户 2026-10-01）：纯函数见 utils/roomIdleNotice.ts
 import { IDOL_IDLE_WINDOW_DAYS, IDOL_IDLE_WINDOW_MS, isIdolIdle } from '../utils/roomIdleNotice';
+// 小房间（加密频道）入房条件：问题/受限提示由服务端给，规则见 utils/roomAccessRules.ts
+import { parseRoomAccess, roomAccessHint } from '../utils/roomAccessRules';
 import { normMemberName } from '../utils/memberMatch';
 import { playerSource } from './room/mediaResolve';
 
@@ -508,6 +510,23 @@ const route = useRoute<any>();
    * 现在置 true = 本侧没有自己的数据，消息区显示明确提示，且不参与 idle 判定。
    */
   const [roomSideClosed, setRoomSideClosed] = useState(false);
+  /**
+   * 小房间「入房问题」（用户 2026-12-08：「小房间都显示关闭了，似乎获取不到小房间的密码」）。
+   *
+   * 小房间是**加密频道**：未回答/未满足入房条件时，消息接口一律拒绝 → 回退大房间 →
+   * 页面只能显示「未开通」。服务端其实在 `im/team/room/info` 里给了条件：
+   *   · question  → 需要在下面这个弹窗里回答（答案通过 `team/channel/question/answer/verify` 校验）
+   *   · restricted → 条件未满足（如需要送鸡腿），只展示服务端文案
+   * 规则解析见 utils/roomAccessRules.ts（与桌面端 fetchRoomReadingAccess 对齐）。
+   */
+  const [roomAccessPrompt, setRoomAccessPrompt] = useState<{ question: string; questionId: string } | null>(null);
+  /** 入房问题弹窗开关（拿到问题时自动弹；关掉后可从提示卡片再打开） */
+  const [roomAccessModalVisible, setRoomAccessModalVisible] = useState(false);
+  /** 入房条件提示（受限/无权限） */
+  const [roomAccessTip, setRoomAccessTip] = useState('');
+  const [roomAccessAnswer, setRoomAccessAnswer] = useState('');
+  const [roomAccessBusy, setRoomAccessBusy] = useState(false);
+  const [roomAccessError, setRoomAccessError] = useState('');
   /** 串味诊断日志节流键（`房间id#侧`）：静默刷新 5s 一轮，同一侧只打一条 */
   const sideClosedLogRef = useRef('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -2031,6 +2050,49 @@ const route = useRoute<any>();
     finally { ownerSampleInflightRef.current[side] = false; }
   }, []);
 
+  /**
+   * 小房间打不开时，向服务端核对**入房条件**（用户 2026-12-08）。
+   *
+   * 触发时机：`openRoom` 发现小房间详情被服务端回退到大房间（= 该侧没有自己的数据）。
+   * 以前这里只说「未开通」，但服务端其实分三种情况：
+   *   · 有权限（allowed）→ 保持原提示（真的是没有消息/已关闭）
+   *   · 需要答题（question）→ 弹窗让用户输入答案，提交后验证并重新拉消息
+   *   · 条件未满足（restricted）→ 展示服务端文案（例如需要送鸡腿）
+   * 结果按房间代次（openSeq）守卫，切房后丢弃。
+   */
+  const checkSmallRoomAccess = useCallback(async (channelId: string, openSeq: number) => {
+    if (!channelId) return;
+    try {
+      const res: any = await pocketApi.getRoomAccessRaw(channelId);
+      if (openSeq !== roomSeqRef.current) return; // 已切房/切侧：丢弃
+      const access = parseRoomAccess(res, channelId);
+      const hint = roomAccessHint(access);
+      logInfo(
+        `[room.access] ch=${channelId} 判定=${access.kind}`
+        + ` 提示=${hint ? `"${hint.slice(0, 60)}"` : '-'}`
+        + ` 问题=${access.question ? 1 : 0} 原因=${access.reason || '-'}`,
+        'room',
+      );
+      if (access.kind === 'question') {
+        setRoomAccessPrompt({ question: access.question, questionId: access.questionId });
+        setRoomAccessTip('');
+        setRoomAccessAnswer('');
+        setRoomAccessError('');
+        setRoomAccessModalVisible(true);
+      } else if (access.kind === 'restricted') {
+        setRoomAccessPrompt(null);
+        setRoomAccessModalVisible(false);
+        setRoomAccessTip(hint);
+      } else {
+        setRoomAccessPrompt(null);
+        setRoomAccessModalVisible(false);
+        setRoomAccessTip('');
+      }
+    } catch {
+      // 核对失败不打扰用户：仍是「未开通」提示（与旧行为一致）
+    }
+  }, []);
+
   // mode: 'internal' = 同房间内切换大/小房间或成员/粉丝发言（同一成员，标题/背景不变，必须秒切、无骨架）
   //       'enter'    = 从房间列表点成员进入（跨成员/跨房间，保留骨架隔离旧房间残留）
   const openRoom = useCallback(async (room: Member, nextMode: RoomMode = 'big', includeFans = showFanMessages, mode: 'internal' | 'enter' = 'enter') => {
@@ -2141,6 +2203,13 @@ const route = useRoute<any>();
     }
     // 切房/切侧先清「小房间不可用」标记：由本次请求的实际命中频道重新判定（见下方串味拦截）
     setRoomSideClosed(false);
+    // 入房条件（问题/受限）同样按本次请求重新判定
+    setRoomAccessPrompt(null);
+    setRoomAccessModalVisible(false);
+    setRoomAccessTip('');
+    setRoomAccessAnswer('');
+    setRoomAccessError('');
+    setRoomAccessBusy(false);
     setRoomSearchQuery('');
     setPlayingMedia(null);
     /**
@@ -2310,6 +2379,15 @@ const route = useRoute<any>();
           `[room] 小房间不可用：详情回退到大房间 ch=${usedChannelId}（本侧=${channelId}）→ 不渲染、不缓存、不重试`,
           'room',
         );
+        /**
+         * 小房间加密：服务端拒绝读消息通常不是「没开通」，而是**入房条件未满足**
+         * （回答问题 / 需要鸡腿）。核对一次并把条件交给 UI —— 否则用户永远只看到
+         * 「该成员的小房间未开通」（用户 2026-12-08「获取不到小房间的密码」）。
+         * 只对小房间侧核对（大房间不会走到这条回退分支）。
+         */
+        if (nextMode === 'small') {
+          checkSmallRoomAccess(channelId, openSeq);
+        }
         return;
       }
       /**
@@ -2446,7 +2524,50 @@ const route = useRoute<any>();
       // 同理：旧请求的 setLoading(false) 会让新房间还在加载时就提前结束 loading，也要守卫
       if (openSeq === roomSeqRef.current) setLoading(false);
     }
-  }, [currentUserId, roomMode, showFanMessages, showToast, t]);
+  }, [checkSmallRoomAccess, currentUserId, roomMode, showFanMessages, showToast, t]);
+
+  /**
+   * 提交小房间入房问题的答案。
+   *
+   * 通过后服务端会记住该账号的访问权限（不再需要这一步），所以成功后直接
+   * 清掉「该侧不可用」标记与缓存，按**同一侧**重新拉一次消息即可看到小房间内容。
+   */
+  const submitRoomAccessAnswer = useCallback(async () => {
+    const prompt = roomAccessPrompt;
+    if (!prompt || roomAccessBusy) return;
+    const answer = roomAccessAnswer.trim();
+    if (!answer) {
+      setRoomAccessError(t('请输入答案'));
+      return;
+    }
+    const openSeq = roomSeqRef.current;
+    const member = selectedRoom;
+    setRoomAccessBusy(true);
+    setRoomAccessError('');
+    try {
+      const res: any = await pocketApi.verifyRoomAnswer(prompt.questionId, answer);
+      const ok = Number(res?.status ?? res?.code) === 200 && res?.success !== false;
+      if (!ok) {
+        setRoomAccessError(String(res?.message || res?.msg || t('答案未能通过验证')));
+        return;
+      }
+      if (openSeq !== roomSeqRef.current) return;
+      logInfo(`[room.access] 入房问题验证通过 ch=${member ? roomChannelId(member, 'small') : '-'}`, 'room');
+      setRoomAccessPrompt(null);
+      setRoomAccessModalVisible(false);
+      setRoomAccessAnswer('');
+      if (member) {
+        const sideKey = roomSideKey(String(member.id || ''), 'small');
+        roomSideUnavailable.delete(sideKey);
+        forgetRoomMessages(sideKey);
+        await openRoom(member, 'small', showFanMessages, 'internal');
+      }
+    } catch (err) {
+      setRoomAccessError(errorMessage(err));
+    } finally {
+      setRoomAccessBusy(false);
+    }
+  }, [openRoom, roomAccessAnswer, roomAccessBusy, roomAccessPrompt, selectedRoom, showFanMessages, t]);
 
   /**
    * 点封面（头像）/「直播中」角标 → **进房间并自动开播她的直播**。
@@ -4337,6 +4458,71 @@ const route = useRoute<any>();
             downloadMedia({ type: 'image', url, title: '' } as any);
           }}
         />
+        {/* 小房间入房问题（加密频道，用户 2026-12-08）：
+            消息接口拒绝读小房间 → openRoom 核对 `room/info` 拿到问题 → 这里回答，
+            通过后服务端记住权限，页面自动重拉该侧消息。 */}
+        <Modal
+          visible={roomAccessModalVisible && !!roomAccessPrompt}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setRoomAccessModalVisible(false)}
+        >
+          <View style={styles.roomAccessShade}>
+            <TouchableOpacity
+              style={StyleSheet.absoluteFillObject}
+              activeOpacity={1}
+              onPress={() => setRoomAccessModalVisible(false)}
+            />
+            <View style={[styles.roomAccessCard, { backgroundColor: palette.surfaceElevated, borderColor: palette.hairline }]}>
+              <View style={styles.roomAccessHead}>
+                <MaterialCommunityIcons name="lock-question" size={18} color={palette.tint} />
+                <Text style={[styles.roomAccessTitle, { color: palette.label }]} numberOfLines={1}>
+                  {t('回答入房问题进入小房间')}
+                </Text>
+              </View>
+              <ScrollView style={styles.roomAccessQuestionWrap} showsVerticalScrollIndicator={false}>
+                <Text style={[styles.roomAccessQuestion, { color: palette.labelSecondary }]}>
+                  {roomAccessPrompt?.question || ''}
+                </Text>
+              </ScrollView>
+              <TextInput
+                style={[styles.roomAccessInput, { color: palette.label, backgroundColor: palette.fill2, borderColor: palette.hairline }]}
+                value={roomAccessAnswer}
+                onChangeText={(v) => {
+                  setRoomAccessAnswer(v);
+                  if (roomAccessError) setRoomAccessError('');
+                }}
+                placeholder={t('请输入答案')}
+                placeholderTextColor={palette.labelTertiary}
+                autoFocus
+                returnKeyType="done"
+                onSubmitEditing={() => { void submitRoomAccessAnswer(); }}
+              />
+              {roomAccessError ? (
+                <Text style={[styles.roomAccessError, { color: palette.danger }]} numberOfLines={2}>{roomAccessError}</Text>
+              ) : null}
+              <View style={styles.roomAccessActions}>
+                <TouchableOpacity
+                  style={[styles.roomAccessBtn, { backgroundColor: palette.fill2 }]}
+                  onPress={() => setRoomAccessModalVisible(false)}
+                  activeOpacity={0.85}
+                >
+                  <Text style={[styles.roomAccessBtnText, { color: palette.labelSecondary }]}>{t('取消')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.roomAccessBtn, { backgroundColor: palette.tint, opacity: roomAccessBusy ? 0.6 : 1 }]}
+                  onPress={() => { void submitRoomAccessAnswer(); }}
+                  disabled={roomAccessBusy}
+                  activeOpacity={0.85}
+                >
+                  <Text style={[styles.roomAccessBtnText, { color: palette.onTint }]}>
+                    {roomAccessBusy ? t('提交中…') : t('提交')}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
         {/* 房间工具栏送礼：**只在没起播时**用这个实例（起播后由宿主内置面板接管，
             与直播页同一份 UI + 同一份数据逻辑 usePlaybackGift）。 */}
         {!roomPlaying ? (
@@ -4727,15 +4913,32 @@ const route = useRoute<any>();
                   这里只显示明确提示：不给「重试」（重试永远只会拿回大房间数据），
                   也不参与「N 天内偶像无消息」判定（那会误报）。 */}
               {!roomSearchOpen && roomMode === 'small' && roomSideClosed ? (
-                <View style={styles.roomSearchEmpty} pointerEvents="none">
+                /* pointerEvents=box-none：卡片里的「回答问题进入」要能点（旧版是 none，只展示文字） */
+                <View style={styles.roomSearchEmpty} pointerEvents="box-none">
                   <View style={styles.roomIdleCard}>
-                    <MaterialCommunityIcons name="door-closed" size={26} color={IDLE_CARD_FG} />
+                    <MaterialCommunityIcons
+                      name={roomAccessPrompt ? 'lock-question' : 'door-closed'}
+                      size={26}
+                      color={IDLE_CARD_FG}
+                    />
                     <Text style={[styles.roomSearchEmptyText, { color: IDLE_CARD_FG }]}>
-                      {t('该成员的小房间未开通')}
+                      {roomAccessPrompt ? t('该成员的小房间需要回答问题才能进入') : t('该成员的小房间未开通')}
                     </Text>
                     <Text style={[styles.roomErrorHint, { color: IDLE_CARD_FG_MUTED }]}>
-                      {t('点「大房间」查看大房间消息')}
+                      {roomAccessTip || t('点「大房间」查看大房间消息')}
                     </Text>
+                    {roomAccessPrompt ? (
+                      <TouchableOpacity
+                        style={[styles.roomErrorRetry, { backgroundColor: palette.tint }]}
+                        onPress={() => {
+                          setRoomAccessError('');
+                          setRoomAccessModalVisible(true);
+                        }}
+                        activeOpacity={0.85}
+                      >
+                        <Text style={[styles.roomErrorRetryText, { color: palette.onTint }]}>{t('回答问题进入')}</Text>
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
                 </View>
               ) : null}
